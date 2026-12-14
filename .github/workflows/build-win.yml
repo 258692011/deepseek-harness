@@ -12,7 +12,7 @@ on:
         default: deepseek-ai/deepseek-harness
         required: true
       source_ref:
-        description: '源码 tag 或分支（留空用 master）'
+        description: '源码标签或分支（留空使用源码仓库的默认分支）'
         type: string
         required: false
 
@@ -37,10 +37,12 @@ jobs:
 
     steps:
       - name: Checkout source
+        id: source
         uses: actions/checkout@v7.0.1
         with:
           repository: ${{ inputs.source_repo }}
           ref: ${{ inputs.source_ref }}
+          persist-credentials: false
           fetch-depth: 0
 
       # pnpm 必须先于 setup-node：后者按 pnpm 的 store 做依赖缓存。
@@ -92,15 +94,33 @@ jobs:
       - name: Build unsigned Windows installer
         run: pnpm run package:desktop:win:x64:unsigned
 
+      # 上传前删除文件名中的 -unsigned，安装包仍未签名。
       - name: Normalize artifact names
+        id: installer
+        env:
+          SOURCE_REF: ${{ inputs.source_ref || steps.source.outputs.ref }}
         run: |
-          Get-ChildItem $env:ARTIFACT_DIR -File |
-            Where-Object { $_.Name -like '*-unsigned.*' } |
+          $version = (Get-Content -LiteralPath 'apps/desktop/package.json' -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "桌面端版本号无效：$version"
+          }
+          $ref = $env:SOURCE_REF -creplace '^refs/tags/', ''
+          if ($ref -clike 'dsh-v*' -and $ref -cne "dsh-v$version") {
+            throw "源码标签 $ref 与桌面端版本 $version 不一致"
+          }
+          $expected = "deepseek-harness-$version-win-x64-unsigned.exe"
+          $installers = @(Get-ChildItem -LiteralPath $env:ARTIFACT_DIR -File -Filter '*.exe')
+          if ($installers.Count -ne 1 -or $installers[0].Name -cne $expected -or $installers[0].Length -eq 0) {
+            throw "需要且仅允许一个非空安装包 $expected，实际文件：$($installers.Name -join ', ')"
+          }
+          Get-ChildItem -LiteralPath $env:ARTIFACT_DIR -File |
+            Where-Object { $_.Name -in @($expected, "$expected.blockmap") } |
             ForEach-Object {
-              $target = $_.Name -replace '-unsigned\.', '.'
+              $target = $_.Name -replace '-unsigned\.exe', '.exe'
               Rename-Item -LiteralPath $_.FullName -NewName $target
               Write-Output "$($_.Name) -> $target"
             }
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: List artifacts
         if: always()
@@ -118,55 +138,46 @@ jobs:
         with:
           name: deepseek-harness-win-x64
           path: |
-            ${{ env.ARTIFACT_DIR }}/*.exe
-            ${{ env.ARTIFACT_DIR }}/*.blockmap
+            ${{ env.ARTIFACT_DIR }}/deepseek-harness-${{ steps.installer.outputs.version }}-win-x64.exe
+            ${{ env.ARTIFACT_DIR }}/deepseek-harness-${{ steps.installer.outputs.version }}-win-x64.exe.blockmap
           if-no-files-found: error
           retention-days: 14
 
-      # artifact 下载一定被 GitHub 包成 zip，所以再挂一份到 Release：
-      # Releases 页的附件是原始文件，点下载就是 exe。
-      # 只放 exe，blockmap 留在 artifact 里——本仓库的更新源指向
-      # download.deepseek.com，不走 GitHub 差量更新。
+      # Release 提供可直接下载的安装包，blockmap 留在本次构建的归档中。
       - name: Publish release
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_REPO: ${{ inputs.source_repo }}
-          SOURCE_REF: ${{ inputs.source_ref }}
+          SOURCE_REF: ${{ inputs.source_ref || steps.source.outputs.ref }}
+          SOURCE_SHA: ${{ steps.source.outputs.commit }}
+          VERSION: ${{ steps.installer.outputs.version }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          $repo = '${{ github.repository }}'
-          $exe = Get-ChildItem $env:ARTIFACT_DIR -Filter '*.exe' | Select-Object -First 1
-          if (-not $exe) { throw "没有找到 exe：$env:ARTIFACT_DIR" }
-
-          # 版本从文件名取：deepseek-harness-<版本>-win-x64.exe
-          $version = ($exe.BaseName -replace '^deepseek-harness-', '') -replace '-win-x64$', ''
-          if ([string]::IsNullOrWhiteSpace($version) -or $version -eq $exe.BaseName) {
-            throw "无法从文件名解析版本：$($exe.Name)"
-          }
-
+          $repo = $env:GITHUB_REPOSITORY
+          $version = $env:VERSION
           $tag = "v$version"
-          $ref = if ($env:SOURCE_REF) { $env:SOURCE_REF } else { 'master' }
-          $sha = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
-          $body = "未签名 Windows x64 安装包（SmartScreen 会拦，选「更多信息 → 仍要运行」）。`n`n" +
-                  "来源：$($env:SOURCE_REPO)@$ref`n" +
-                  "构建：[#$($env:GITHUB_RUN_NUMBER)]($($env:RUN_URL))`n" +
-                  "SHA256：``$sha``"
-
-          # 同版本重跑时换掉旧 Release，避免标签冲突。
+          # 同版重跑保留原 Release 和标签，新包仍可从本次构建下载。
           gh release view $tag --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release delete $tag --repo $repo --yes --cleanup-tag
-            if ($LASTEXITCODE -ne 0) { throw "删除旧 Release $tag 失败" }
+            Write-Output "已保留 $tag 的原发布，本次安装包见 $env:RUN_URL"
+            return
           }
 
+          $exe = Get-Item -LiteralPath (Join-Path $env:ARTIFACT_DIR "deepseek-harness-$version-win-x64.exe")
+          $sha = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash
+          $body = "自行构建的 Windows x64 安装包，未签名。`n`n" +
+                  "来源：[$($env:SOURCE_REPO)@$($env:SOURCE_REF)](https://github.com/$env:SOURCE_REPO/commit/$env:SOURCE_SHA)`n`n" +
+                  "构建：[#$($env:GITHUB_RUN_NUMBER)]($($env:RUN_URL))`n`n" +
+                  "SHA256：``$sha``"
           $ghArgs = @(
             'release', 'create', $tag, $exe.FullName,
             '--repo', $repo,
+            '--target', $env:GITHUB_SHA,
             '--title', "DeepSeek Harness $version · Windows x64",
             '--notes', $body
           )
-          if ($version -match '(?i)alpha|beta|rc|pre|dev|nightly') {
+          if ($version -match '-') {
             $ghArgs += '--prerelease'
           } else {
             $ghArgs += '--latest'
